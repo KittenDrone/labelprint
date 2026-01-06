@@ -5,7 +5,7 @@
 This is a web service to print labels on Brother QL label printers.
 """
 
-import sys, logging, random, json, argparse
+import sys, logging, random, json, argparse, os, datetime, re
 from io import BytesIO
 
 from bottle import run, route, get, post, response, request, jinja2_view as view, static_file, redirect
@@ -13,8 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from brother_ql.devicedependent import models, label_type_specs, label_sizes
 from brother_ql.devicedependent import ENDLESS_LABEL, DIE_CUT_LABEL, ROUND_DIE_CUT_LABEL
-from brother_ql import BrotherQLRaster, create_label
-from brother_ql.backends import backend_factory, guess_backend
+# Removed physical printing imports
 
 from font_helpers import get_fonts
 
@@ -119,8 +118,9 @@ def create_label_im(text, **kwargs):
         if line == '': line = ' '
         lines.append(line)
     text = '\n'.join(lines)
-    linesize = im_font.getsize(text)
-    textsize = draw.multiline_textsize(text, font=im_font)
+    # linesize = im_font.getsize(text) # Removed in Pillow 10+
+    left, top, right, bottom = draw.multiline_textbbox((0, 0), text, font=im_font)
+    textsize = (right - left, bottom - top)
     width, height = kwargs['width'], kwargs['height']
     if kwargs['orientation'] == 'standard':
         if label_type in (ENDLESS_LABEL,):
@@ -163,7 +163,7 @@ def create_label_grocy(text, **kwargs):
     product_font = ImageFont.truetype(kwargs['font_path'], 100)
     duedate_font = ImageFont.truetype(kwargs['font_path'], 60)
     width = kwargs['width']
-    height = 200
+    height = kwargs['height']
     if kwargs['orientation'] == 'rotated':
         tw = width
         width = height
@@ -225,6 +225,22 @@ def image_to_png_bytes(im):
     image_buffer.seek(0)
     return image_buffer.read()
 
+def save_label_as_pdf(image, base_name):
+    # Sanitize filename
+    sanitized_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', str(base_name))
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"{sanitized_name}_{timestamp}.pdf"
+
+    # Create the directory if it doesn't exist (though step 1 did it, good to be safe)
+    output_dir = "pdf_output"
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    full_path = os.path.join(output_dir, filename)
+
+    image.save(full_path, "PDF", resolution=300.0)
+    return filename, full_path
+
 @post('/api/print/grocy')
 @get('/api/print/grocy')
 def print_grocy():
@@ -246,33 +262,23 @@ def print_grocy():
         return_dict['error'] = 'Please provide the product for the label'
         return return_dict
 
+    # Enforce dimensions 40mm x 30mm @ 300 DPI
+    context['width'] = 472
+    context['height'] = 354
+
     im = create_label_grocy(**context)
     if DEBUG: im.save('sample-out.png')
 
-    if context['kind'] == ENDLESS_LABEL:
-        rotate = 0 if context['orientation'] == 'standard' else 90
-    elif context['kind'] in (ROUND_DIE_CUT_LABEL, DIE_CUT_LABEL):
-        rotate = 'auto'
+    try:
+        filename, full_path = save_label_as_pdf(im, context['product'])
+        return_dict['success'] = True
+        return_dict['filename'] = filename
+        return_dict['path'] = full_path
+    except Exception as e:
+        return_dict['message'] = str(e)
+        logger.warning('Exception happened during PDF generation: %s', e)
+        return return_dict
 
-    qlr = BrotherQLRaster(CONFIG['PRINTER']['MODEL'])
-    red = False
-    if 'red' in context['label_size']:
-        red = True
-    create_label(qlr, im, context['label_size'], red=red, threshold=context['threshold'], cut=True, rotate=rotate)
-
-    if not DEBUG:
-        try:
-            be = BACKEND_CLASS(CONFIG['PRINTER']['PRINTER'])
-            be.write(qlr.data)
-            be.dispose()
-            del be
-        except Exception as e:
-            return_dict['message'] = str(e)
-            logger.warning('Exception happened: %s', e)
-            return return_dict
-
-    return_dict['success'] = True
-    if DEBUG: return_dict['data'] = str(qlr.data)
     return return_dict
 
 @post('/api/print/text')
@@ -299,37 +305,31 @@ def print_text():
         return_dict['error'] = 'Please provide the text for the label'
         return return_dict
 
+    # Enforce dimensions 40mm x 30mm @ 300 DPI
+    context['width'] = 472
+    context['height'] = 354
+
     im = create_label_im(**context)
     if DEBUG: im.save('sample-out.png')
 
-    if context['kind'] == ENDLESS_LABEL:
-        rotate = 0 if context['orientation'] == 'standard' else 90
-    elif context['kind'] in (ROUND_DIE_CUT_LABEL, DIE_CUT_LABEL):
-        rotate = 'auto'
+    base_name = "text_label"
+    if context['text']:
+        base_name = context['text'][:20] # use first 20 chars
 
-    qlr = BrotherQLRaster(CONFIG['PRINTER']['MODEL'])
-    red = False
-    if 'red' in context['label_size']:
-        red = True
-    create_label(qlr, im, context['label_size'], red=red, threshold=context['threshold'], cut=True, rotate=rotate)
+    try:
+        filename, full_path = save_label_as_pdf(im, base_name)
+        return_dict['success'] = True
+        return_dict['filename'] = filename
+        return_dict['path'] = full_path
+    except Exception as e:
+        return_dict['message'] = str(e)
+        logger.warning('Exception happened during PDF generation: %s', e)
+        return return_dict
 
-    if not DEBUG:
-        try:
-            be = BACKEND_CLASS(CONFIG['PRINTER']['PRINTER'])
-            be.write(qlr.data)
-            be.dispose()
-            del be
-        except Exception as e:
-            return_dict['message'] = str(e)
-            logger.warning('Exception happened: %s', e)
-            return return_dict
-
-    return_dict['success'] = True
-    if DEBUG: return_dict['data'] = str(qlr.data)
     return return_dict
 
 def main():
-    global DEBUG, FONTS, BACKEND_CLASS, CONFIG
+    global DEBUG, FONTS, CONFIG
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', default=False)
     parser.add_argument('--loglevel', type=lambda x: getattr(logging, x.upper()), default=False)
@@ -337,11 +337,12 @@ def main():
     parser.add_argument('--default-label-size', default=False, help='Label size inserted in your printer. Defaults to 62.')
     parser.add_argument('--default-orientation', default=False, choices=('standard', 'rotated'), help='Label orientation, defaults to "standard". To turn your text by 90°, state "rotated".')
     parser.add_argument('--model', default=False, choices=models, help='The model of your printer (default: QL-500)')
-    parser.add_argument('printer',  nargs='?', default=False, help='String descriptor for the printer to use (like tcp://192.168.0.23:9100 or file:///dev/usb/lp0)')
+    # Removed printer argument since physical printer is no longer used
+
     args = parser.parse_args()
 
-    if args.printer:
-        CONFIG['PRINTER']['PRINTER'] = args.printer
+    # if args.printer:
+    #     CONFIG['PRINTER']['PRINTER'] = args.printer
 
     if args.port:
         PORT = args.port
@@ -375,11 +376,7 @@ def main():
 
     logging.basicConfig(level=LOGLEVEL)
 
-    try:
-        selected_backend = guess_backend(CONFIG['PRINTER']['PRINTER'])
-    except ValueError:
-        parser.error("Couln't guess the backend to use from the printer string descriptor")
-    BACKEND_CLASS = backend_factory(selected_backend)['backend_class']
+    # Removed backend initialization
 
     if CONFIG['LABEL']['DEFAULT_SIZE'] not in label_sizes:
         parser.error("Invalid --default-label-size. Please choose on of the following:\n:" + " ".join(label_sizes))
